@@ -153,3 +153,48 @@ jobs:
         with:
           name: floating-subtitle-apk
           path: "**/app/build/outputs/apk/debug/app-debug.apk"
+      - name: Fix AndroidManifest.xml
+        run: |
+          MANIFEST="floating_subtitle_android_project.zip/extracted_project/SubTra/app/src/main/AndroidManifest.xml"
+          THEME=$(grep -o 'android:theme="[^"]*"' "$MANIFEST" | head -n 1)
+          [ -z "$THEME" ] && THEME='android:theme="@android:style/Theme.DeviceDefault.NoActionBar"'
+          cat << 'EOF' > "$MANIFEST"
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="SubTra"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:supportsRtl="true"
+                  __THEME__>
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".SubtitleOverlayService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone" />
+
+              </application>
+
+          </manifest>
+          EOF
+          sed -i "s|__THEME__|$THEME|g" "$MANIFEST"
