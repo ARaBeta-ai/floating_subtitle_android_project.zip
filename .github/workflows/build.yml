@@ -1,0 +1,218 @@
+name: Build APK from ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP, Fix Android 14 Crash, Enhance Audio, and Add Logo
+        run: |
+          mkdir -p extracted_project
+          unzip -o floating_subtitle_android_project.zip -d extracted_project || true
+          PROJECT_DIR=$(dirname "$(find extracted_project -maxdepth 5 -name 'build.gradle.kts' | head -n 1)")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          printf "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nandroid.nonTransitiveRClass=true\n" > "$PROJECT_DIR/gradle.properties"
+          python3 - <<'PY'
+          import re, zlib, struct
+          from pathlib import Path
+
+          Q = chr(34)
+          root = Path("extracted_project")
+
+          for m in root.rglob("AndroidManifest.xml"):
+              txt = m.read_text(encoding="utf-8")
+              perms = [
+                  f"<uses-permission android:name={Q}android.permission.SYSTEM_ALERT_WINDOW{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.FOREGROUND_SERVICE{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.FOREGROUND_SERVICE_MICROPHONE{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.RECORD_AUDIO{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.MODIFY_AUDIO_SETTINGS{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.POST_NOTIFICATIONS{Q} />",
+                  f"<uses-permission android:name={Q}android.permission.INTERNET{Q} />",
+              ]
+              for p in perms:
+                  name = p.split(Q)[1]
+                  if name not in txt:
+                      txt = txt.replace("<application", f"    {p}\n\n    <application", 1)
+
+              txt = re.sub(
+                  r"<application\b([^>]*)>",
+                  lambda g: "<application" + re.sub(r"\sandroid:(roundIcon|icon)=\"[^\"]*\"", "", g.group(1)) + f" android:icon={Q}@mipmap/ic_launcher{Q} android:roundIcon={Q}@mipmap/ic_launcher_round{Q}>",
+                  txt,
+                  count=1,
+              )
+
+              def fix_service(g):
+                  body = g.group(1)
+                  self_close = body.rstrip().endswith("/")
+                  body = re.sub(r"\s*/\s*$", "", body)
+                  body = re.sub(r"\sandroid:foregroundServiceType=\"[^\"]*\"", "", body)
+                  end = " />" if self_close else ">"
+                  return f"<service{body} android:foregroundServiceType={Q}mediaProjection|microphone{Q}{end}"
+
+              txt = re.sub(r"<service\b([^>]*SubtitleOverlayService[^>]*)>", fix_service, txt, count=1)
+              m.write_text(txt, encoding="utf-8")
+
+          for kt in root.rglob("*.kt"):
+              txt = kt.read_text(encoding="utf-8")
+              orig = txt
+
+              # Optimasi sumber audio ke VOICE_RECOGNITION & 16kHz Mono untuk Whisper
+              txt = txt.replace("MediaRecorder.AudioSource.MIC", "MediaRecorder.AudioSource.VOICE_RECOGNITION")
+              txt = txt.replace("AudioSource.MIC", "AudioSource.VOICE_RECOGNITION")
+              txt = re.sub(r"setAudioSamplingRate\(\s*\d+\s*\)", "setAudioSamplingRate(16000)", txt)
+              txt = re.sub(r"setAudioEncodingBitRate\(\s*\d+\s*\)", "setAudioEncodingBitRate(32000)", txt)
+              txt = re.sub(r"setAudioChannels\(\s*\d+\s*\)", "setAudioChannels(1)", txt)
+
+              if kt.name == "SubtitleOverlayService.kt":
+                  for imp in (
+                      "import android.Manifest",
+                      "import android.content.pm.PackageManager",
+                      "import android.content.pm.ServiceInfo",
+                      "import android.widget.Toast",
+                      "import androidx.core.content.ContextCompat",
+                  ):
+                      if imp not in txt:
+                          txt = txt.replace("import android.content.Intent", f"import android.content.Intent\n{imp}", 1)
+
+                  # 1. Perbaiki Regex("...") yang terpotong beberapa baris (baris 200-202)
+                  txt = re.sub(r'Regex\(\s*"[^"]*\\s\+[^"]*"\s*\)', r'Regex("\\s+")', txt, flags=re.S)
+
+                  # 2. Perbaiki deklarasi private fun yang terpotong baris baru atau tanpa nama
+                  txt = re.sub(r'\b(private\s+fun)\s+([a-zA-Z_]\w*\s*\()', r'\1 \2', txt)
+                  txt = re.sub(r'\b(private\s+fun)\s*\(', r'\1 unusedHelper(', txt)
+
+                  # 3. Jalankan startForeground mandiri sebelum getMediaProjection (Android 14)
+                  if re.search(r'startForeground\(\s*101\s*,', txt):
+                      txt = re.sub(r'^[ \t]*startForeground\(\s*101\s*,[^)]+\)[ \t]*\n?', "", txt, flags=re.M)
+                      fg_setup = (
+                          'if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n'
+                          '                val ch = android.app.NotificationChannel("subtra_fg_channel", "SubTra Overlay", android.app.NotificationManager.IMPORTANCE_LOW)\n'
+                          '                getSystemService(android.app.NotificationManager::class.java)?.createNotificationChannel(ch)\n'
+                          '            }\n'
+                          '            val fgNotif = androidx.core.app.NotificationCompat.Builder(this, "subtra_fg_channel")\n'
+                          '                .setContentTitle("SubTra Aktif")\n'
+                          '                .setContentText("Menerjemahkan layar & suara")\n'
+                          '                .setSmallIcon(android.R.drawable.ic_btn_speak_now)\n'
+                          '                .build()\n'
+                          '            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED\n'
+                          '            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {\n'
+                          '                val fgType = if (hasMic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION\n'
+                          '                startForeground(101, fgNotif, fgType)\n'
+                          '            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {\n'
+                          '                startForeground(101, fgNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)\n'
+                          '            } else {\n'
+                          '                startForeground(101, fgNotif)\n'
+                          '            }'
+                      )
+                      txt = txt.replace(
+                          "mediaProjection = projectionManager.getMediaProjection(resultCode, data)",
+                          f"{fg_setup}\n            mediaProjection = projectionManager.getMediaProjection(resultCode, data)",
+                          1,
+                      )
+
+                  txt = txt.replace(
+                      "windowManager.addView(overlayView, params)",
+                      f"try {{ windowManager.addView(overlayView, params) }} catch (e: Exception) {{ Toast.makeText(this, {Q}Aktifkan izin Tampil di Atas Aplikasi Lain{Q}, Toast.LENGTH_LONG).show(); stopSelf() }}",
+                  )
+
+                  # Filter halusinasi umum Whisper saat video sunyi
+                  def inject_filter(m_fn):
+                      header, param = m_fn.group(1), m_fn.group(2)
+                      return (
+                          f"{header}\n"
+                          f"        val cleanText = {param}.trim()\n"
+                          f"        val hallucinations = listOf({Q}terima kasih telah menonton{Q}, {Q}thank you for watching{Q}, {Q}subtitles by{Q}, {Q}amara.org{Q}, {Q}mbc{Q}, {Q}you{Q})\n"
+                          f"        if (cleanText.length < 2 || hallucinations.any {{ cleanText.equals(it, ignoreCase = true) }}) return"
+                      )
+
+                  if "hallucinations" not in txt:
+                      txt = re.sub(
+                          r"(fun\s+handleRecognizedText\s*\(\s*(\w+)\s*:\s*String\s*\)\s*\{)",
+                          inject_filter,
+                          txt,
+                          count=1,
+                      )
+
+              if txt != orig:
+                  kt.write_text(txt, encoding="utf-8")
+
+          res_dir = next(root.rglob("res"))
+          for d in ("drawable", "mipmap-anydpi-v26", "mipmap-xxxhdpi"):
+              (res_dir / d).mkdir(parents=True, exist_ok=True)
+
+          (res_dir / "drawable/ic_launcher_background.xml").write_text(
+              f"<?xml version={Q}1.0{Q} encoding={Q}utf-8{Q}?>\n"
+              f"<vector xmlns:android={Q}http://schemas.android.com/apk/res/android{Q} android:width={Q}108dp{Q} android:height={Q}108dp{Q} android:viewportWidth={Q}108{Q} android:viewportHeight={Q}108{Q}>\n"
+              f"    <path android:fillColor={Q}#0F172A{Q} android:pathData={Q}M0,0h108v108h-108z{Q}/>\n"
+              f"    <path android:fillColor={Q}#1E3A8A{Q} android:pathData={Q}M0,0L108,0L108,76Q54,96 0,72Z{Q}/>\n"
+              f"    <path android:fillColor={Q}#2563EB{Q} android:fillAlpha={Q}0.45{Q} android:pathData={Q}M84,24m-28,0a28,28 0,1 1,56 0a28,28 0,1 1,-56 0{Q}/>\n"
+              f"</vector>\n",
+              encoding="utf-8",
+          )
+
+          (res_dir / "drawable/ic_launcher_foreground.xml").write_text(
+              f"<?xml version={Q}1.0{Q} encoding={Q}utf-8{Q}?>\n"
+              f"<vector xmlns:android={Q}http://schemas.android.com/apk/res/android{Q} android:width={Q}108dp{Q} android:height={Q}108dp{Q} android:viewportWidth={Q}108{Q} android:viewportHeight={Q}108{Q}>\n"
+              f"    <path android:fillColor={Q}#38BDF8{Q} android:pathData={Q}M32,28h44a6,6 0,0 1,6 6v24a6,6 0,0 1,-6 6h-44a6,6 0,0 1,-6,-6v-24a6,6 0,0 1,6,-6z{Q}/>\n"
+              f"    <path android:fillColor={Q}#0F172A{Q} android:pathData={Q}M49,39l13,7l-13,7z{Q}/>\n"
+              f"    <path android:fillColor={Q}#FFFFFF{Q} android:pathData={Q}M26,64h56a5,5 0,0 1,5 5v10a5,5 0,0 1,-5 5h-56a5,5 0,0 1,-5,-5v-10a5,5 0,0 1,5,-5z{Q}/>\n"
+              f"    <path android:fillColor={Q}#2563EB{Q} android:pathData={Q}M31,70h28v3h-28z{Q}/>\n"
+              f"    <path android:fillColor={Q}#38BDF8{Q} android:pathData={Q}M62,70h15v3h-15z{Q}/>\n"
+              f"    <path android:fillColor={Q}#94A3B8{Q} android:pathData={Q}M36,76h36v2.5h-36z{Q}/>\n"
+              f"</vector>\n",
+              encoding="utf-8",
+          )
+
+          adaptive = (
+              f"<?xml version={Q}1.0{Q} encoding={Q}utf-8{Q}?>\n"
+              f"<adaptive-icon xmlns:android={Q}http://schemas.android.com/apk/res/android{Q}>\n"
+              f"    <background android:drawable={Q}@drawable/ic_launcher_background{Q}/>\n"
+              f"    <foreground android:drawable={Q}@drawable/ic_launcher_foreground{Q}/>\n"
+              f"</adaptive-icon>\n"
+          )
+          (res_dir / "mipmap-anydpi-v26/ic_launcher.xml").write_text(adaptive, encoding="utf-8")
+          (res_dir / "mipmap-anydpi-v26/ic_launcher_round.xml").write_text(adaptive, encoding="utf-8")
+
+          w = h = 192
+          raw = bytearray()
+          for y in range(h):
+              raw.append(0)
+              for x in range(w):
+                  if (46 <= x <= 146 and 46 <= y <= 106) or (36 <= x <= 156 and 114 <= y <= 148):
+                      raw.extend((0x38, 0xBD, 0xF8, 0xFF))
+                  else:
+                      raw.extend((0x1E, 0x3A, 0x8A, 0xFF))
+          chk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+          png = b"\x89PNG\r\n\x1a\n" + chk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chk(b"IDAT", zlib.compress(bytes(raw))) + chk(b"IEND", b"")
+          (res_dir / "mipmap-xxxhdpi/ic_launcher.png").write_bytes(png)
+          (res_dir / "mipmap-xxxhdpi/ic_launcher_round.png").write_bytes(png)
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Build Debug APK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          cd "$PROJECT_DIR"
+          if [ ! -f ./gradlew ]; then gradle wrapper --gradle-version 8.7; fi
+          chmod +x ./gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: floating-subtitle-apk
+          path: "**/app/build/outputs/apk/debug/app-debug.apk"
